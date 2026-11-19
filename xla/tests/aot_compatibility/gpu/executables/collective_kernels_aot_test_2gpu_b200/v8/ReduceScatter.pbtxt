@@ -1968,7 +1968,7 @@ gpu_executable {
           }
         }
       }
-      computation_stream_id: 0
+      communication_stream_id: 0
     }
   }
   thunks {
