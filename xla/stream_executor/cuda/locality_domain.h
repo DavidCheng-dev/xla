@@ -61,8 +61,23 @@ class LocalityDomain {
 // unimplemented error when the CUDA toolkit or driver is older than 13.4.
 absl::StatusOr<int> GetLocalityDomainCount(CUdevice device);
 
+// Exposed for unit testing.
+struct LocalityDomainSplitParams {
+  unsigned int sm_count = 0;
+  bool use_supplemental_sms = false;
+  bool use_backfill = false;
+};
+
+// Computes the per-domain SM split parameters for cuDevSmResourceSplit.
+LocalityDomainSplitParams ComputeLocalityDomainSplitParams(
+    int driver_version, bool has_supplemental_sms, unsigned int total_sms,
+    int domain_count);
+
 // Splits the device's SMs by locality domain and creates one LocalityDomain
 // (each backed by a GreenContext) per domain, returned in domain-id order.
+// On CUDA 13.5+, each domain receives all physical SMs belonging to that
+// locality domain (so sm_count() may vary across domains on asymmetrically
+// harvested GPUs); on CUDA 13.4, SMs are split evenly with backfill.
 // The device's primary CUDA context must be current on the calling thread.
 // Returns an unimplemented error when the CUDA toolkit or driver is older
 // than 13.4.
