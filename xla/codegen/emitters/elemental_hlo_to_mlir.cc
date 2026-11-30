@@ -507,13 +507,10 @@ absl::StatusOr<Value> EmitMulAdd(Value lhs, Value rhs, Value accumulator,
                                  mlir::Type accumulator_type,
                                  ImplicitLocOpBuilder& b) {
   if (primitive_util::IsFloatingPointType(result_element_type)) {
-    if (result_element_type == PrimitiveType::BF16) {
-      lhs = EmitFloatCast(lhs, b.getF32Type(), b);
-      rhs = EmitFloatCast(rhs, b.getF32Type(), b);
-    }
-    Value casted =
-        EmitFloatCast(arith::MulFOp::create(b, lhs, rhs), accumulator_type, b);
-    return arith::AddFOp::create(b, accumulator, casted);
+    lhs = EmitFloatCast(lhs, accumulator_type, b);
+    rhs = EmitFloatCast(rhs, accumulator_type, b);
+    return arith::AddFOp::create(b, accumulator,
+                                 arith::MulFOp::create(b, lhs, rhs));
   }
   if (result_element_type == PrimitiveType::PRED) {
     return arith::OrIOp::create(b, accumulator,
@@ -541,8 +538,13 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
   const IndexingMap& rhs_indexing_map =
       indexing.indexing_maps.at(1).begin()->map();
 
+  const bool use_f32_accumulator =
+      result_element_type.isBF16() ||
+      (result_element_type.isF16() && instr->opcode() == HloOpcode::kDot &&
+       instr->precision_config().algorithm() ==
+           PrecisionConfig::ALG_DOT_F16_F16_F32);
   const mlir::Type accumulator_type =
-      result_element_type.isBF16() ? b.getF32Type() : result_element_type;
+      use_f32_accumulator ? b.getF32Type() : result_element_type;
   Value accum_init_value;
   if (auto complex_ty = mlir::dyn_cast<mlir::ComplexType>(accumulator_type)) {
     // For complex, build real-zero and imag-zero separately:
@@ -599,8 +601,8 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
                         EmitLoopNestWithStatus(b, indices, {accum_init_value},
                                                lhs_indexing_map, body));
   TF_RET_CHECK(results.size() == 1);
-  if (result_element_type.isBF16()) {
-    return {{arith::TruncFOp::create(b, b.getBF16Type(), results.front())}};
+  if (accumulator_type != result_element_type) {
+    return {{EmitFloatCast(results.front(), result_element_type, b)}};
   }
   return {{results.front()}};
 }
