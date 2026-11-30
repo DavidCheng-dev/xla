@@ -39,6 +39,7 @@ limitations under the License.
 #include "mlir/Interfaces/CallInterfaces.h"
 #include "mlir/Interfaces/FunctionImplementation.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/codegen/xtile/ir/xtile_attrs.h"
 
 #define GET_OP_CLASSES
 #include "xla/codegen/xtile/ir/xtile_interface_ops.cc.inc"
@@ -264,6 +265,56 @@ mlir::LogicalResult SelectBufferOp::verify() {
       result_offset != 0) {
     return emitOpError("expected result memref to have zero offset, got ")
            << result_type;
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult KernelEpochOp::verify() {
+  // HasParent<"EntryFuncOp"> is checked before this runs.
+  auto entry = mlir::cast<EntryFuncOp>((*this)->getParentOp());
+  if (!entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires the parent entry function to have a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult BarrierOp::verify() {
+  // Barriers may sit in nested regions, so search all ancestors.
+  auto entry = (*this)->getParentOfType<EntryFuncOp>();
+  if (!entry || !entry.getHasSignalBuffer() || !entry.getHasRank()) {
+    return emitOpError(
+        "requires an enclosing entry function with a signal buffer and rank");
+  }
+  if (getSignalBuffers() != entry.getSignalBuffer()) {
+    return emitOpError(
+        "expected the signal buffer of the parent entry function");
+  }
+  if (getRank() != entry.getRank()) {
+    return emitOpError("expected the rank of the parent entry function");
+  }
+  if (!getEpoch().getDefiningOp<KernelEpochOp>()) {
+    return emitOpError("expected epoch to be produced by xtile.kernel_epoch");
+  }
+  if (getBarrierMode() == BarrierMode::kSymmetric) {
+    if (getSignalSlot() || getSignalStride() != 0) {
+      return emitOpError(
+          "symmetric barrier_mode requires signal_slot to be omitted and "
+          "signal_stride to be 0");
+    }
+    return mlir::success();
+  }
+  if (getSignalStride() == 0 || !getSignalSlot()) {
+    return emitOpError(
+        "asymmetric barrier_mode requires a positive signal_stride and a "
+        "signal_slot");
   }
   return mlir::success();
 }
