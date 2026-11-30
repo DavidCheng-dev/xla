@@ -194,6 +194,7 @@ def TritonXLALowerXTilePass :
     "mlir::memref::MemRefDialect",
     "mlir::triton::xla::XlaTritonDialect",
     "triton::TritonDialect",
+    "triton::gpu::TritonGPUDialect",
   ];
 
 }
