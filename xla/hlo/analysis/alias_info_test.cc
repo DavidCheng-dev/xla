@@ -1018,6 +1018,34 @@ ENTRY main {
                          HloOperandIndex{0, {1}}, {0}}));
 }
 
+// Verifies that tuple level output_to_operand_aliasing on custom calls expands
+// to leaf array pairs unless overridden by a more specific explicit entry.
+TEST_F(GetInPlaceInputOutputPairsTest, CustomCallTupleAliasingExpandsToLeaves) {
+  const char* const kHlo = R"(
+HloModule test
+
+ENTRY main {
+  p0 = (f32[2,3], f32[4]) parameter(0)
+  p1 = f32[2,3] parameter(1)
+  t = ((f32[2,3], f32[4]), (f32[2,3], f32[4])) tuple(p0, p0)
+  ROOT cc = (f32[2,3], f32[4]) custom-call(t, p1), custom_call_target="foo",
+      output_to_operand_aliasing={{}: (0, {1}), {0}: (1, {})}
+}
+)";
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* cc = FindInstruction(module.get(), "cc");
+
+  auto pairs = alias_info_.GetInPlaceInputOutputPairs(cc);
+
+  EXPECT_THAT(
+      pairs,
+      ::testing::UnorderedElementsAre(
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1}}, {}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{0, {1, 1}},
+                                                 {1}},
+          std::pair<HloOperandIndex, ShapeIndex>{HloOperandIndex{1, {}}, {0}}));
+}
+
 // Verifies in-place behavior for set-dimension-size.
 TEST_F(GetInPlaceInputOutputPairsTest, SetDimensionSize) {
   const char* const kHlo = R"(
