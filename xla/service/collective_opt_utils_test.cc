@@ -21,6 +21,9 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -1220,6 +1223,257 @@ TEST_F(MatchWithDynamicSliceTableLookupTest,
       /*allow_multiple_users=*/false);
 
   EXPECT_FALSE(spec.has_value());
+}
+
+struct BuildDSSplitReplicaGroupsCase {
+  absl::string_view name;
+  absl::string_view offset_hlo;
+  bool expect_match;
+};
+
+class BuildDSSplitReplicaGroupsTest : public HloHardwareIndependentTestBase {
+ protected:
+  static std::string BuildModuleHlo(absl::string_view offset_hlo) {
+    std::string hlo = R"(
+      HloModule module
+      %sum {
+        %a = bf16[] parameter(0)
+        %b = bf16[] parameter(1)
+        ROOT %add = bf16[] add(%a, %b)
+      }
+      ENTRY %main {
+        %p = bf16[512,32,256] parameter(0)
+        %ar = bf16[512,32,256] all-reduce(%p), channel_id=1,
+          replica_groups={{0,1,2,3,4,5,6,7}}, use_global_device_ids=true,
+          to_apply=%sum
+        %pid = u32[] partition-id()
+        %zero = s32[] constant(0)
+)";
+    hlo.append(offset_hlo);
+    hlo.append(R"(
+        ROOT %ds = bf16[128,32,256] dynamic-slice(%ar, %offset, %zero, %zero),
+          dynamic_slice_sizes={128,32,256}
+      }
+    )");
+    return hlo;
+  }
+
+  static std::optional<
+      std::pair<std::vector<ReplicaGroup>, std::vector<ReplicaGroup>>>
+  RunBuildDSSplit(HloModule* module) {
+    const auto* ar = Cast<HloChannelInstruction>(
+        module->entry_computation()->GetInstructionWithName("ar"));
+    const HloInstruction* ds =
+        module->entry_computation()->GetInstructionWithName("ds");
+    return BuildDSSplitReplicaGroups(
+        ar, ds, /*split_dim=*/0, /*ds_factor=*/4, ar->replica_groups(),
+        /*num_partitions=*/8, /*num_replicas=*/1, /*is_cross_module=*/true,
+        /*use_global_device_ids=*/true);
+  }
+};
+
+class BuildDSSplitReplicaGroupsOffsetTest
+    : public BuildDSSplitReplicaGroupsTest,
+      public ::testing::WithParamInterface<BuildDSSplitReplicaGroupsCase> {};
+
+TEST_P(BuildDSSplitReplicaGroupsOffsetTest, EvaluatesOffsetExpressions) {
+  const BuildDSSplitReplicaGroupsCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(BuildModuleHlo(tc.offset_hlo)));
+  auto result = RunBuildDSSplit(module.get());
+  ASSERT_EQ(result.has_value(), tc.expect_match);
+  if (tc.expect_match) {
+    ASSERT_EQ(result->first.size(), 2);
+    EXPECT_THAT(result->first[0].replica_ids(), ElementsAre(0, 1, 2, 3));
+    EXPECT_THAT(result->first[1].replica_ids(), ElementsAre(4, 5, 6, 7));
+    ASSERT_EQ(result->second.size(), 4);
+    EXPECT_THAT(result->second[0].replica_ids(), ElementsAre(0, 4));
+    EXPECT_THAT(result->second[1].replica_ids(), ElementsAre(1, 5));
+    EXPECT_THAT(result->second[2].replica_ids(), ElementsAre(2, 6));
+    EXPECT_THAT(result->second[3].replica_ids(), ElementsAre(3, 7));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OffsetEdgeCases, BuildDSSplitReplicaGroupsOffsetTest,
+    ::testing::Values(
+        BuildDSSplitReplicaGroupsCase{"OutOfBoundsIotaRejected",
+                                      R"(
+        %iota = s32[2]{0} iota(), iota_dimension=0
+        %idx1 = s32[1] dynamic-slice(%iota, %pid), dynamic_slice_sizes={1}
+        %idx = s32[] reshape(%idx1)
+        %table = s32[8]{0} constant({0,128,256,384,0,128,256,384})
+        %id = s32[1] dynamic-slice(%table, %idx), dynamic_slice_sizes={1}
+        %offset = s32[] reshape(%id)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"InBoundsIotaAccepted",
+                                      R"(
+        %iota = s32[8]{0} iota(), iota_dimension=0
+        %idx1 = s32[1] dynamic-slice(%iota, %pid), dynamic_slice_sizes={1}
+        %idx = s32[] reshape(%idx1)
+        %table = s32[8]{0} constant({0,128,256,384,0,128,256,384})
+        %id = s32[1] dynamic-slice(%table, %idx), dynamic_slice_sizes={1}
+        %offset = s32[] reshape(%id)
+)",
+                                      /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{"SignChangingU32ToS32ConvertRejected",
+                                      R"(
+        %table = u32[8]{0} constant({0,128,256,4294967295,0,128,256,4294967295})
+        %id = u32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %id_s = u32[] reshape(%id)
+        %as_s32 = s32[] convert(%id_s)
+        %c384 = s32[] constant(384)
+        %offset = s32[] clamp(%zero, %as_s32, %c384)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"ValidU32ClampToS32ConvertAccepted",
+                                      R"(
+        %table = u32[8]{0} constant({0,128,256,384,0,128,256,384})
+        %id = u32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %id_s = u32[] reshape(%id)
+        %u0 = u32[] constant(0)
+        %u384 = u32[] constant(384)
+        %clamped = u32[] clamp(%u0, %id_s, %u384)
+        %offset = s32[] convert(%clamped)
+)",
+                                      /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{
+            "SignChangingS32ToU32ConvertEvaluatesUnsigned",
+            R"(
+        %table = s32[8]{0} constant({0,128,256,-1,0,128,256,-1})
+        %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %id_s = s32[] reshape(%id)
+        %as_u32 = u32[] convert(%id_s)
+        %u0 = u32[] constant(0)
+        %u384 = u32[] constant(384)
+        %offset = u32[] clamp(%u0, %as_u32, %u384)
+)",
+            /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{"SignChangingU32ToS32BitcastRejected",
+                                      R"(
+        %table = u32[8]{0} constant({0,128,256,4294967295,0,128,256,4294967295})
+        %id = u32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %as_s32 = s32[] bitcast(%id)
+        %c384 = s32[] constant(384)
+        %offset = s32[] clamp(%zero, %as_s32, %c384)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"ValidU32ToS32BitcastAccepted",
+                                      R"(
+        %table = u32[8]{0} constant({0,128,256,384,0,128,256,384})
+        %id = u32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %offset = s32[] bitcast(%id)
+)",
+                                      /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{"S32MultiplyWraparoundRejected",
+                                      R"(
+        %table = s32[8]{0} constant({0,64,128,1073741824,0,64,128,1073741824})
+        %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %id_s = s32[] reshape(%id)
+        %two = s32[] constant(2)
+        %mul = s32[] multiply(%id_s, %two)
+        %c384 = s32[] constant(384)
+        %offset = s32[] clamp(%zero, %mul, %c384)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"S64MultiplyOverflowNoUb",
+                                      R"(
+        %pid_s64 = s64[] convert(%pid)
+        %scale_s64 = s64[] constant(4611686018427387904)
+        %offset = s64[] multiply(%pid_s64, %scale_s64)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"S64SubtractOverflowNoUb",
+                                      R"(
+        %pid_s64 = s64[] convert(%pid)
+        %min_s64 = s64[] constant(-9223372036854775808)
+        %scaled = s64[] multiply(%pid_s64, %min_s64)
+        %offset = s64[] subtract(%scaled, %pid_s64)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{"U64UnderflowExceedingInt64MaxRejected",
+                                      R"(
+        %pid_u64 = u64[] convert(%pid)
+        %ones = u32[8]{0} constant({1,1,1,1,1,1,1,1})
+        %one1 = u32[1] dynamic-slice(%ones, %pid), dynamic_slice_sizes={1}
+        %one_u64 = u64[] convert(u32[] reshape(%one1))
+        %offset = u64[] subtract(%pid_u64, %one_u64)
+)",
+                                      /*expect_match=*/false},
+        BuildDSSplitReplicaGroupsCase{
+            "SubtractWithCopyWrappedPartitionIdConvertAccepted",
+            R"(
+        %table = s32[8]{0} constant({0,0,0,0,512,512,512,512})
+        %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %base = s32[] reshape(%id)
+        %pid_copy = u32[] copy(%pid)
+        %pid_s32 = s32[] convert(%pid_copy)
+        %scale = s32[] constant(128)
+        %mul = s32[] multiply(%pid_s32, %scale)
+        %offset = s32[] subtract(%mul, %base)
+)",
+            /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{
+            "SubtractWithClampedU32TableLookupConvertAccepted",
+            R"(
+        %idx_table = u32[8]{0} constant({0,1,2,3,4,5,6,7})
+        %idx1 = u32[1] dynamic-slice(%idx_table, %pid), dynamic_slice_sizes={1}
+        %idx = u32[] reshape(%idx1)
+        %table = s32[8]{0} constant({0,0,0,0,512,512,512,512})
+        %id = s32[1] dynamic-slice(%table, %idx), dynamic_slice_sizes={1}
+        %base = s32[] reshape(%id)
+        %u0 = u32[] constant(0)
+        %u7 = u32[] constant(7)
+        %clamped = u32[] clamp(%u0, %idx, %u7)
+        %clamped_s32 = s32[] convert(%clamped)
+        %scale = s32[] constant(128)
+        %mul = s32[] multiply(%clamped_s32, %scale)
+        %offset = s32[] subtract(%mul, %base)
+)",
+            /*expect_match=*/true},
+        BuildDSSplitReplicaGroupsCase{
+            "SubtractWithUnprovableClampOnPartitionIdRejected",
+            R"(
+        %table = s32[8]{0} constant({0,0,0,0,512,512,512,512})
+        %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %base = s32[] reshape(%id)
+        %u0 = u32[] constant(0)
+        %u7 = u32[] constant(7)
+        %clamped = u32[] clamp(%u0, %pid, %u7)
+        %clamped_s32 = s32[] convert(%clamped)
+        %scale = s32[] constant(128)
+        %mul = s32[] multiply(%clamped_s32, %scale)
+        %offset = s32[] subtract(%mul, %base)
+)",
+            /*expect_match=*/false}),
+    [](const ::testing::TestParamInfo<BuildDSSplitReplicaGroupsCase>& info) {
+      return std::string(info.param.name);
+    });
+
+TEST_F(BuildDSSplitReplicaGroupsTest, DeepSubtractDiamondDagCompletesLinearly) {
+  std::string offset_hlo = R"(
+        %table = s32[8]{0} constant({0,128,256,384,0,128,256,384})
+        %id = s32[1] dynamic-slice(%table, %pid), dynamic_slice_sizes={1}
+        %base = s32[] reshape(%id)
+        %d0 = s32[] convert(%pid)
+)";
+  for (int i = 0; i < 60; ++i) {
+    offset_hlo += "        %d" + std::to_string(i + 1) +
+                  " = s32[] subtract(%d" + std::to_string(i) + ", %d" +
+                  std::to_string(i) + ")\n";
+  }
+  offset_hlo += "        %offset = s32[] subtract(%base, %d60)\n";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(BuildModuleHlo(offset_hlo)));
+  auto result = RunBuildDSSplit(module.get());
+  ASSERT_TRUE(result.has_value());
+  ASSERT_EQ(result->first.size(), 2);
+  EXPECT_THAT(result->first[0].replica_ids(), ElementsAre(0, 1, 2, 3));
+  EXPECT_THAT(result->first[1].replica_ids(), ElementsAre(4, 5, 6, 7));
 }
 
 }  // namespace
