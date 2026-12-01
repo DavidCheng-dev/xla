@@ -14,10 +14,13 @@
 # ============================================================================
 """Tests for json_to_tensorboard.py."""
 
+import contextlib
+import io
 import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 
 import json_to_tensorboard
@@ -133,6 +136,60 @@ class TestJsonToTensorBoard(unittest.TestCase):
       self.assertAlmostEqual(
           events[0].value, self.cpu_data["metrics"][base_key]["value"]
       )
+
+  def _write_json_and_run(self, data, step):
+    """Writes JSON to a temp file, runs converter, and returns stdout + ea."""
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".json", delete=False
+    ) as f:
+      json.dump(data, f)
+      json_path = f.name
+    self.addCleanup(lambda: os.path.exists(json_path) and os.remove(json_path))
+
+    stdout = io.StringIO()
+    with contextlib.redirect_stdout(stdout):
+      self.run_script(json_path, step)
+
+    ea = EventAccumulator(self.output_dir)
+    ea.Reload()
+    return stdout.getvalue(), ea
+
+  def test_skipped_metrics_excluded_from_count_and_events(self):
+    """Verifies skipped None/missing and non-numeric metrics are not counted."""
+    test_step = 5
+    mixed_data = {
+        "metrics": {
+            "latency": {"value": 2.5},
+            "missing": {},
+            "explicit_none": {"value": None},
+            "unit": {"value": "n/a"},
+        }
+    }
+
+    output, ea = self._write_json_and_run(mixed_data, test_step)
+
+    self.assertIn("Successfully wrote 1 metrics to TensorBoard.", output)
+    self.assertIn("::warning::Skipping non-numeric metric 'unit': n/a", output)
+    self.assertEqual(ea.Tags()["scalars"], ["latency"])
+    events = ea.Scalars("latency")
+    self.assertEqual(len(events), 1)
+    self.assertEqual(events[0].step, test_step)
+    self.assertAlmostEqual(events[0].value, 2.5)
+
+  def test_all_skipped_metrics_reports_zero_written(self):
+    """Verifies written count is zero when every metric is skipped."""
+    skipped_data = {
+        "metrics": {
+            "missing": {},
+            "explicit_none": {"value": None},
+            "unit": {"value": "n/a"},
+        }
+    }
+
+    output, ea = self._write_json_and_run(skipped_data, step=0)
+
+    self.assertIn("Successfully wrote 0 metrics to TensorBoard.", output)
+    self.assertEqual(ea.Tags()["scalars"], [])
 
 
 if __name__ == "__main__":
