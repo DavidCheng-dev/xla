@@ -133,10 +133,11 @@ template <typename T>
 class LiteralUtilFloatTest : public LiteralUtilTest {};
 
 using FloatTypes = ::testing::Types<
-    float, half, bfloat16, tsl::float4_e2m1fn, tsl::float8_e3m4,
-    tsl::float8_e4m3, tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn,
-    tsl::float8_e4m3fnuz, tsl::float8_e5m2, tsl::float8_e5m2fnuz,
-    tsl::float8_e5m3fnu, tsl::float8_e8m0fnu>;
+    float, half, bfloat16, tsl::float4_e2m1fn, tsl::float6_e3m2fn,
+    tsl::float6_e2m3fn, tsl::float8_e3m4, tsl::float8_e4m3,
+    tsl::float8_e4m3b11fnuz, tsl::float8_e4m3fn, tsl::float8_e4m3fnuz,
+    tsl::float8_e5m2, tsl::float8_e5m2fnuz, tsl::float8_e5m3fnu,
+    tsl::float8_e8m0fnu>;
 
 class FloatTypeNames {
  public:
@@ -2694,6 +2695,12 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   using e2m1 = tsl::float4_e2m1fn;
   auto vector_f4e2m1fn =
       LiteralUtil::CreateR1<e2m1>({e2m1{1.0}, e2m1{2.0}, e2m1{-3.0}});
+  using e3m2 = tsl::float6_e3m2fn;
+  auto vector_f6e3m2fn = LiteralUtil::CreateR1<e3m2>(
+      {e3m2{1.0}, e3m2{-0.0}, e3m2{28.0}, e3m2{-3.0}});
+  using e2m3 = tsl::float6_e2m3fn;
+  auto vector_f6e2m3fn = LiteralUtil::CreateR1<e2m3>(
+      {e2m3{1.0}, e2m3{-0.0}, e2m3{7.5}, e2m3{-3.0}});
   using e5 = tsl::float8_e5m2;
   auto vector_f8e5m2 =
       LiteralUtil::CreateR1<e5>({e5{10.0}, e5{20.0}, e5{-32.0}});
@@ -2741,6 +2748,8 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
   EXPECT_EQ(vector_c128, to_from_proto(vector_c128));
   EXPECT_EQ(vector_bfloat16, to_from_proto(vector_bfloat16));
   EXPECT_EQ(vector_f4e2m1fn, to_from_proto(vector_f4e2m1fn));
+  EXPECT_EQ(vector_f6e3m2fn, to_from_proto(vector_f6e3m2fn));
+  EXPECT_EQ(vector_f6e2m3fn, to_from_proto(vector_f6e2m3fn));
   EXPECT_EQ(vector_f8e3m4, to_from_proto(vector_f8e3m4));
   EXPECT_EQ(vector_f8e4m3, to_from_proto(vector_f8e4m3));
   EXPECT_EQ(vector_f8e4m3b11, to_from_proto(vector_f8e4m3b11));
@@ -2759,6 +2768,99 @@ TEST_F(LiteralUtilTest, ProtoRoundTrip) {
 
   EXPECT_NE(one_f32, two_f32);
   EXPECT_NE(one_f32, to_from_proto(two_f32));
+}
+
+TEST_F(LiteralUtilTest, ProtoRoundTripF6) {
+  using e3m2 = tsl::float6_e3m2fn;
+  using e2m3 = tsl::float6_e2m3fn;
+
+  // Verify 1-byte-per-element proto wire encoding and round-trip for F6E3M2FN.
+  Literal e3m2_vec = LiteralUtil::CreateR1<e3m2>(
+      {e3m2{1.0}, e3m2{-0.0}, e3m2{0.25}, e3m2{28.0}, e3m2{-28.0}});
+  LiteralProto e3m2_proto = e3m2_vec.ToProto();
+  EXPECT_EQ(e3m2_proto.f6e3m2fns().size(), 5);
+  EXPECT_TRUE(e3m2_proto.f6e2m3fns().empty());
+  EXPECT_EQ(static_cast<uint8_t>(e3m2_proto.f6e3m2fns()[0]), 0x0c);
+  EXPECT_EQ(static_cast<uint8_t>(e3m2_proto.f6e3m2fns()[1]), 0x20);
+  EXPECT_EQ(static_cast<uint8_t>(e3m2_proto.f6e3m2fns()[2]), 0x04);
+  EXPECT_EQ(static_cast<uint8_t>(e3m2_proto.f6e3m2fns()[3]), 0x1f);
+  EXPECT_EQ(static_cast<uint8_t>(e3m2_proto.f6e3m2fns()[4]), 0x3f);
+  ASSERT_OK_AND_ASSIGN(Literal e3m2_roundtrip,
+                       Literal::CreateFromProto(e3m2_proto));
+  EXPECT_EQ(e3m2_vec, e3m2_roundtrip);
+
+  // Verify 1-byte-per-element proto wire encoding and round-trip for F6E2M3FN.
+  Literal e2m3_vec = LiteralUtil::CreateR1<e2m3>(
+      {e2m3{1.0}, e2m3{-0.0}, e2m3{0.25}, e2m3{7.5}, e2m3{-7.5}});
+  LiteralProto e2m3_proto = e2m3_vec.ToProto();
+  EXPECT_EQ(e2m3_proto.f6e2m3fns().size(), 5);
+  EXPECT_TRUE(e2m3_proto.f6e3m2fns().empty());
+  EXPECT_EQ(static_cast<uint8_t>(e2m3_proto.f6e2m3fns()[0]), 0x08);
+  EXPECT_EQ(static_cast<uint8_t>(e2m3_proto.f6e2m3fns()[1]), 0x20);
+  EXPECT_EQ(static_cast<uint8_t>(e2m3_proto.f6e2m3fns()[2]), 0x02);
+  EXPECT_EQ(static_cast<uint8_t>(e2m3_proto.f6e2m3fns()[3]), 0x1f);
+  EXPECT_EQ(static_cast<uint8_t>(e2m3_proto.f6e2m3fns()[4]), 0x3f);
+  ASSERT_OK_AND_ASSIGN(Literal e2m3_roundtrip,
+                       Literal::CreateFromProto(e2m3_proto));
+  EXPECT_EQ(e2m3_vec, e2m3_roundtrip);
+
+  // Scalars, 2D arrays, empty arrays, tuples, and dynamic shapes.
+  Literal e3m2_scalar = LiteralUtil::CreateR0<e3m2>(e3m2{2.0});
+  Literal e2m3_2d = LiteralUtil::CreateR2<e2m3>(
+      {{e2m3{0.5}, e2m3{1.0}}, {e2m3{-1.0}, e2m3{7.5}}});
+  Literal e3m2_empty =
+      Literal::CreateFromShape(ShapeUtil::MakeShape(F6E3M2FN, {0}));
+  Literal e2m3_empty =
+      Literal::CreateFromShape(ShapeUtil::MakeShape(F6E2M3FN, {0}));
+  Literal f6_tuple = LiteralUtil::MakeTuple(
+      {&e3m2_scalar, &e2m3_2d, &e3m2_empty, &e2m3_empty});
+  ASSERT_OK_AND_ASSIGN(Literal f6_tuple_roundtrip,
+                       Literal::CreateFromProto(f6_tuple.ToProto()));
+  EXPECT_EQ(f6_tuple, f6_tuple_roundtrip);
+
+  Literal e3m2_dynamic = LiteralUtil::CreateR1<e3m2>({e3m2{1.0}, e3m2{-2.0}});
+  e3m2_dynamic.SetDynamicSize(0, 1);
+  ASSERT_OK_AND_ASSIGN(Literal e3m2_dynamic_roundtrip,
+                       Literal::CreateFromProto(e3m2_dynamic.ToProto()));
+  EXPECT_EQ(e3m2_dynamic, e3m2_dynamic_roundtrip);
+  Literal e2m3_dynamic = LiteralUtil::CreateR1<e2m3>({e2m3{0.5}, e2m3{7.5}});
+  e2m3_dynamic.SetDynamicSize(0, 1);
+  ASSERT_OK_AND_ASSIGN(Literal e2m3_dynamic_roundtrip,
+                       Literal::CreateFromProto(e2m3_dynamic.ToProto()));
+  EXPECT_EQ(e2m3_dynamic, e2m3_dynamic_roundtrip);
+
+  // LiteralProtoHasValues must recognize f6e3m2fns/f6e2m3fns even when
+  // prohibit_empty_literal=false, and clear payloads must yield zeros.
+  ASSERT_OK_AND_ASSIGN(
+      Literal e3m2_nonempty_flag,
+      Literal::CreateFromProto(e3m2_proto, /*prohibit_empty_literal=*/false));
+  EXPECT_EQ(e3m2_vec, e3m2_nonempty_flag);
+  ASSERT_OK_AND_ASSIGN(
+      Literal e2m3_nonempty_flag,
+      Literal::CreateFromProto(e2m3_proto, /*prohibit_empty_literal=*/false));
+  EXPECT_EQ(e2m3_vec, e2m3_nonempty_flag);
+
+  e3m2_proto.clear_f6e3m2fns();
+  EXPECT_FALSE(Literal::CreateFromProto(e3m2_proto).ok());
+  ASSERT_OK_AND_ASSIGN(
+      Literal e3m2_cleared,
+      Literal::CreateFromProto(e3m2_proto, /*prohibit_empty_literal=*/false));
+  EXPECT_TRUE(e3m2_cleared.IsAll(0));
+
+  // Size mismatches and wrong-container payloads must be rejected.
+  e3m2_proto.set_f6e3m2fns("abc");
+  EXPECT_FALSE(Literal::CreateFromProto(e3m2_proto).ok());
+  e3m2_proto.clear_f6e3m2fns();
+  e3m2_proto.set_f6e2m3fns(std::string(5, '\x08'));
+  EXPECT_FALSE(Literal::CreateFromProto(e3m2_proto).ok());
+
+  e2m3_proto.clear_f6e2m3fns();
+  EXPECT_FALSE(Literal::CreateFromProto(e2m3_proto).ok());
+  e2m3_proto.set_f6e2m3fns("abcdef");
+  EXPECT_FALSE(Literal::CreateFromProto(e2m3_proto).ok());
+  e2m3_proto.clear_f6e2m3fns();
+  e2m3_proto.set_f6e3m2fns(std::string(5, '\x0c'));
+  EXPECT_FALSE(Literal::CreateFromProto(e2m3_proto).ok());
 }
 
 TEST_F(LiteralUtilTest, InvalidProtoNoValues) {
@@ -3521,11 +3623,12 @@ class LiteralSerializationTest : public ::testing::Test,
   static std::vector<Shape> GenerateSimpleParams() {
     std::vector<Shape> params;
     for (PrimitiveType element_type :
-         {PRED,          S4,       U4,         S8,       U8,         S16,
-          U16,           S32,      U32,        S64,      U64,        F16,
-          F32,           F64,      BF16,       F4E2M1FN, F8E3M4,     F8E4M3,
-          F8E4M3B11FNUZ, F8E4M3FN, F8E4M3FNUZ, F8E5M2,   F8E5M2FNUZ, F8E5M3FNU,
-          F8E8M0FNU,     C64,      C128}) {
+         {PRED,          S4,         U4,         S8,         U8,
+          S16,           U16,        S32,        U32,        S64,
+          U64,           F16,        F32,        F64,        BF16,
+          F4E2M1FN,      F6E3M2FN,   F6E2M3FN,   F8E3M4,     F8E4M3,
+          F8E4M3B11FNUZ, F8E4M3FN,   F8E4M3FNUZ, F8E5M2,     F8E5M2FNUZ,
+          F8E5M3FNU,     F8E8M0FNU,  C64,        C128}) {
       for (const DimensionVector& dimensions : {
                DimensionVector{},
                DimensionVector{0},
